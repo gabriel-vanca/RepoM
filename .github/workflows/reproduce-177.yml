@@ -1,0 +1,103 @@
+name: reproduce-177
+
+on:
+  push:
+    branches:
+    - test/177-reproduce
+
+permissions:
+  contents: read
+
+jobs:
+  reproduce:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: probe-repo
+    - uses: actions/checkout@v4
+      with:
+        repository: coenm/RepoM
+        ref: main
+        path: before
+    - uses: actions/checkout@v4
+      with:
+        ref: fix/177-hide-shell-window
+        path: after
+    - uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: 10.0.x
+
+    - name: Build both harnesses
+      shell: pwsh
+      run: |
+        foreach ($v in 'before', 'after') {
+          $dir = "$env:RUNNER_TEMP\$v"
+          New-Item -ItemType Directory $dir | Out-Null
+          Copy-Item probe-repo\probe\Program.cs $dir
+          Copy-Item "$v\src\RepoM.Api\IO\ProcessHelper.cs" $dir
+          Set-Content "$dir\$v.csproj" @'
+        <Project Sdk="Microsoft.NET.Sdk">
+          <PropertyGroup>
+            <OutputType>WinExe</OutputType>
+            <TargetFramework>net10.0-windows</TargetFramework>
+            <Nullable>enable</Nullable>
+          </PropertyGroup>
+          <ItemGroup>
+            <PackageReference Include="Microsoft.Extensions.Logging.Abstractions" Version="10.0.0" />
+          </ItemGroup>
+        </Project>
+        '@
+          dotnet build "$dir\$v.csproj" -o "$dir\out" --nologo -v q
+          if ($LASTEXITCODE) { throw "build failed" }
+        }
+
+    - name: Run RepoM's ProcessHelper
+      shell: pwsh
+      run: |
+        $bin = "$env:RUNNER_TEMP\bin"
+        New-Item -ItemType Directory $bin | Out-Null
+        # stands in for 'code', which is also a .cmd on PATH
+        Set-Content "$bin\repomprobe.cmd" '@ping -n 20 127.0.0.1 >nul'
+        $appPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\App Paths\repomgui.exe'
+        New-Item $appPath -Force -Value "$env:WINDIR\System32\charmap.exe" | Out-Null
+        $env:PATH = "$bin;$env:PATH"
+
+        function Run($terminal) {
+          foreach ($target in 'repomprobe', 'repomgui') {
+            foreach ($v in 'before', 'after') {
+              $log = "$env:RUNNER_TEMP\result.txt"
+              Remove-Item $log -ErrorAction Ignore
+              "=== terminal=$terminal command=$target code=$v"
+              Start-Process "$env:RUNNER_TEMP\$v\out\$v.exe" -ArgumentList $target, $log -Wait
+              Get-Content $log
+              Get-Process ping, charmap, cmd, WindowsTerminal, OpenConsole -ErrorAction Ignore |
+                Where-Object Id -ne $PID | Stop-Process -Force -ErrorAction Ignore
+              Start-Sleep 2
+            }
+          }
+        }
+
+        "OS: $((Get-CimInstance Win32_OperatingSystem).Caption)"
+        Run 'default'
+
+        $wt = Get-AppxPackage Microsoft.WindowsTerminal
+        "Windows Terminal package: $($wt.Version)"
+        if (-not $wt) {
+          $url = 'https://github.com/microsoft/terminal/releases/download/v1.22.11751.0/Microsoft.WindowsTerminal_1.22.11751.0_8wekyb3d8bbwe.msixbundle_Windows10_PreinstallKit.zip'
+          try {
+            Invoke-WebRequest $url -OutFile "$env:RUNNER_TEMP\wt.zip"
+            Expand-Archive "$env:RUNNER_TEMP\wt.zip" "$env:RUNNER_TEMP\wt"
+            Get-ChildItem "$env:RUNNER_TEMP\wt" -Filter '*x64*.appx' | ForEach-Object { Add-AppxPackage $_.FullName }
+            Add-AppxPackage (Get-ChildItem "$env:RUNNER_TEMP\wt" -Filter '*.msixbundle').FullName
+          } catch {
+            "Windows Terminal install failed: $($_.Exception.Message)"
+          }
+          "Windows Terminal package after install: $((Get-AppxPackage Microsoft.WindowsTerminal).Version)"
+        }
+        $startup = 'HKCU:\Console\%%Startup'
+        New-Item $startup -Force | Out-Null
+        Set-ItemProperty $startup DelegationConsole '{2EACA947-7F5F-4CFA-BA87-8F7FBEEFBE69}'
+        Set-ItemProperty $startup DelegationTerminal '{E12CFF52-A866-4C77-9A90-F570A7AA2C6B}'
+        Run 'WindowsTerminal'
